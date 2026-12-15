@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         mydealz Werbebanner Blocker
 // @namespace    local.mydealz.adblock
-// @version      1.0.1
+// @version      1.1.0
 // @updateURL    https://raw.githubusercontent.com/ysamjo/userscripts/main/mydealz/mydealz%20Adblock.user.js
 // @downloadURL  https://raw.githubusercontent.com/ysamjo/userscripts/main/mydealz/mydealz%20Adblock.user.js
 // @homepageURL  https://github.com/ysamjo/userscripts/tree/main/mydealz
-// @description  Blendet Werbebanner, Ad-Slots und Campaign-Banner (Black Friday etc.) auf mydealz.de aus.
+// @description  Blendet Werbebanner, Ad-Slots, Campaign-Banner (Black Friday etc.) und die "Aktuelle Prospekte"-Karte auf mydealz.de aus.
 // @match        https://www.mydealz.de/*
 // @run-at       document-start
 // @grant        none
@@ -24,6 +24,7 @@
     leftStickyAdSlot: true,      // Sticky-Ad links
     rightStickyAdSlot: true,     // Sticky-Ad rechts
     browserExtensionBanner: true,// Browser-Extension-Banner
+    leafletsWidget: true,        // "Aktuelle … Prospekte" (z. B. Netto in Pforzheim) auf Deal-Seiten
   };
 
   // ---------------------------------------------------------------------------
@@ -49,6 +50,9 @@
     browserExtensionBanner: [
       '#browserExtensionBannerPortal',
     ],
+    leafletsWidget: [
+      '[data-t="leafletsWidget"]',
+    ],
   };
 
   // ---------------------------------------------------------------------------
@@ -67,6 +71,7 @@
     if (CFG.leftStickyAdSlot)   selectors.push(...SELECTORS.leftStickyAdSlot);
     if (CFG.rightStickyAdSlot)  selectors.push(...SELECTORS.rightStickyAdSlot);
     if (CFG.browserExtensionBanner) selectors.push(...SELECTORS.browserExtensionBanner);
+    if (CFG.leafletsWidget)        selectors.push(...SELECTORS.leafletsWidget);
 
     style.textContent = `${selectors.join(',\n')} {
       display: none !important;
@@ -96,6 +101,8 @@
         if (el.nodeType !== 1) continue;
         if (TARGET_IDS.has(el.id)) el.remove();
         else if (el.getAttribute?.('data-t') === 'eventPromotionHeader') el.remove();
+        else if (el.getAttribute?.('data-t') === 'leafletsWidget') el.remove();
+        else if (CFG.leafletsWidget) el.querySelectorAll?.('[data-t="leafletsWidget"]').forEach((n) => n.remove());
       }
     }
   });
