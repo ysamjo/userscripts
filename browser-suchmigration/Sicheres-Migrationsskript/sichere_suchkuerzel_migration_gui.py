@@ -1,40 +1,84 @@
 #!/usr/bin/env python3
-"""GUI für sichere Suchkürzel-Migration zwischen Chromium-Browsern."""
+"""GUI für sichere Suchkürzel-Migration zwischen Chromium-Browsern und Search."""
 
 from __future__ import annotations
 
 import datetime as dt
 import json
 import os
+import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from tkinter import (
-    ttk,
-    filedialog,
-    messagebox,
-    END,
-    Listbox,
-    MULTIPLE,
-    SINGLE,
-)
-import tkinter as tk
+from urllib.parse import urlparse
+
+try:
+    from tkinter import (
+        ttk,
+        filedialog,
+        messagebox,
+        END,
+        Listbox,
+        MULTIPLE,
+        SINGLE,
+    )
+    import tkinter as tk
+except ImportError:  # Erlaubt Import der Transferlogik ohne Tk (z. B. Tests/Server).
+    class _MissingTk:
+        Tk = object
+
+        def __getattr__(self, name):
+            return self
+
+    tk = _MissingTk()
+    ttk = _MissingTk()
+    filedialog = _MissingTk()
+    messagebox = _MissingTk()
+    END = "end"
+    MULTIPLE = "multiple"
+    SINGLE = "single"
+    Listbox = object
 
 
 # --- Browser-Konfiguration ---
 HOME = Path.home()
+SEARCH_APP = Path("/Applications/Search.app")
+SEARCH_PLIST = HOME / "Library/Preferences/com.officecommun.search.plist"
+SEARCH_SUPPORT = HOME / "Library/Application Support/Search"
+SEARCH_COLUMNS = ["keyword", "url", "short_name", "input_encodings", "is_active"]
 BROWSERS = {
     "Chrome": HOME / "Library/Application Support/Google/Chrome",
     "Brave": HOME / "Library/Application Support/BraveSoftware/Brave-Browser",
     "Ego Lite": HOME / "Library/Application Support/Citro Labs/ego lite",
+    "Search": SEARCH_SUPPORT,
 }
+
+
+def is_search_root(path: Path) -> bool:
+    candidate = Path(path)
+    return candidate == SEARCH_SUPPORT or candidate.name == "Search"
+
+
+def is_search_profile(profile: Path) -> bool:
+    return is_search_root(profile)
+
+
+def search_available(root: Path | None = None, plist_file: Path | None = None) -> bool:
+    plist = Path(plist_file) if plist_file is not None else SEARCH_PLIST
+    if root is not None and Path(root) != SEARCH_SUPPORT:
+        return Path(root).is_dir()
+    return SEARCH_APP.exists() or plist.is_file() or SEARCH_SUPPORT.is_dir()
 
 
 def profiles(browser_root: Path) -> list[Path]:
     """Profile eines Browser-Roots. Wirft PermissionError mit Hinweistext."""
+    if is_search_root(browser_root):
+        return [browser_root] if search_available(browser_root) else []
     if not browser_root.is_dir():
         return []
     try:
@@ -53,6 +97,11 @@ def profiles(browser_root: Path) -> list[Path]:
 
 
 def browser_running(browser_name: str) -> bool:
+    if browser_name == "Search":
+        # Niemals `pgrep -fl Search` verwenden: das matcht macOS-Systemprozesse
+        # wie PlaceholderSettingsSearchTermsIntents. Nur exakte Prozessnamen.
+        result = subprocess.run(["pgrep", "-x", "Search"], capture_output=True, text=True)
+        return bool(result.stdout.strip())
     patterns = {
         "Chrome": ["Google Chrome", "Google Chrome Helper"],
         "Brave": ["Brave Browser"],
@@ -91,6 +140,77 @@ def read_keywords(web_data: Path) -> tuple[list[str], list[dict[str, object]]]:
     return columns, rows
 
 
+def read_search_keywords(plist_file: Path | None = None) -> list[dict[str, object]]:
+    """Liest Search-Suchkürzel aus `search.keywords` (Live oder Plist-Datei)."""
+    if plist_file is not None:
+        source = Path(plist_file)
+        if not source.is_file():
+            return []
+        raw_plist = source.read_bytes()
+    else:
+        result = subprocess.run(
+            ["defaults", "export", "com.officecommun.search", "-"],
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            return []
+        raw_plist = result.stdout
+    try:
+        data = plistlib.loads(raw_plist)
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("search.keywords")
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        value = raw
+    elif isinstance(raw, (bytes, bytearray)):
+        try:
+            value = json.loads(bytes(raw).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return []
+    elif isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+    else:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return []
+
+
+def write_search_keywords(keywords: list[dict[str, object]], plist_file: Path | None = None) -> None:
+    """Schreibt Search-Suchkürzel als UTF-8-JSON in `search.keywords`."""
+    payload = json.dumps(keywords, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if plist_file is not None:
+        target = Path(plist_file)
+        data: dict[str, object] = {}
+        if target.is_file():
+            try:
+                loaded = plistlib.loads(target.read_bytes())
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data["search.keywords"] = payload
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+        return
+    result = subprocess.run(
+        ["defaults", "write", "com.officecommun.search", "search.keywords", "-data", payload.hex()],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "defaults write ist fehlgeschlagen.")
+
+
 def xml_value(parent: ET.Element, name: str, value: object) -> None:
     node = ET.SubElement(parent, "field", name=name)
     if value is None:
@@ -106,7 +226,50 @@ def xml_value(parent: ET.Element, name: str, value: object) -> None:
         node.text = str(value)
 
 
+def short_name_from_url(url: str, fallback: str) -> str:
+    probe = url.replace("{searchTerms}", "SEARCHWORDSGOHERE").replace("%s", "SEARCHWORDSGOHERE")
+    try:
+        host = urlparse(probe).hostname or ""
+    except ValueError:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host or fallback
+
+
+def export_search_xml(output: Path, plist_file: Path | None = None) -> Path:
+    """Exportiert Search-Suchkürzel ins Chromium-kompatible XML-Format."""
+    keywords = read_search_keywords(plist_file)
+    root = ET.Element("browser-search-export", {"version": "1", "created": dt.datetime.now().isoformat()})
+    provider = ET.SubElement(root, "default-search-provider")
+    provider.text = json.dumps(None)
+    engines = ET.SubElement(root, "search-engines")
+    engines.set("columns", ",".join(SEARCH_COLUMNS))
+    for item in keywords:
+        keyword = item.get("keyword")
+        template = item.get("template")
+        if not isinstance(keyword, str) or not isinstance(template, str):
+            continue
+        url = template.replace("%s", "{searchTerms}")
+        values: dict[str, object] = {
+            "keyword": keyword,
+            "url": url,
+            "short_name": short_name_from_url(url, keyword),
+            "input_encodings": "UTF-8",
+            "is_active": 1,
+        }
+        engine = ET.SubElement(engines, "engine")
+        for column in SEARCH_COLUMNS:
+            xml_value(engine, column, values[column])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(output, encoding="utf-8", xml_declaration=True)
+    return output
+
+
 def export_xml(profile: Path, output: Path) -> str:
+    if is_search_profile(profile):
+        export_search_xml(output)
+        return f"Export gespeichert: {output}"
     preferences = json.loads((profile / "Preferences").read_text(encoding="utf-8"))
     columns, rows = read_keywords(profile / "Web Data")
     root = ET.Element("browser-search-export", {"version": "1", "created": dt.datetime.now().isoformat()})
@@ -141,6 +304,162 @@ def parse_xml(source: Path) -> tuple[object, list[dict[str, object]]]:
     return provider, engines
 
 
+def convert_search_url(url: str) -> str:
+    """Konvertiert Chromium-/Transfer-Platzhalter in Search-Templates."""
+    value = str(url)
+    value = value.replace("{google:baseURL}", "https://www.google.com/")
+    value = value.replace("{inputEncoding}", "UTF-8")
+    value = value.replace("{outputEncoding}", "UTF-8")
+    value = value.replace("{searchTerms}", "%s")
+    value = re.sub(r"\{[^{}]*\}", "", value)
+    previous = None
+    while previous != value:
+        previous = value
+        # Leere Query-Parameter (`key=`) entfernen, wertlose wie `?%s` behalten.
+        value = re.sub(r"(?<=[?&])[^=&#?]+=(?=(?:&|#|$))", "", value)
+        value = re.sub(r"\?{2,}", "?", value)
+        value = re.sub(r"&{2,}", "&", value)
+        value = re.sub(r"\?&+", "?", value)
+        value = re.sub(r"&+(?=\?|#)", "", value)
+        value = re.sub(r"[?&]+(?=#|$)", "", value)
+    return value
+
+
+def validate_search_url(url: str) -> bool:
+    """Prüft, ob eine konvertierte URL von Search akzeptiert wird."""
+    if url.count("%s") != 1:
+        return False
+    probe = url.replace("%s", "SEARCHWORDSGOHERE")
+    try:
+        parsed = urlparse(probe)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    if "SEARCHWORDSGOHERE" in parsed.netloc or "%s" in parsed.netloc:
+        return False
+    if (
+        "SEARCHWORDSGOHERE" not in parsed.path
+        and "SEARCHWORDSGOHERE" not in parsed.query
+        and "SEARCHWORDSGOHERE" not in parsed.fragment
+    ):
+        return False
+    try:
+        hostname = parsed.hostname or ""
+    except ValueError:
+        return False
+    if not hostname or "SEARCHWORDSGOHERE" in hostname or "%s" in hostname:
+        return False
+    if any(character.isspace() for character in hostname):
+        return False
+    if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
+        return False
+    for label in hostname.split("."):
+        if not label or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(character.isalnum() or character in "-_" for character in label):
+            return False
+    return True
+
+
+def node_text(node: ET.Element, tag: str) -> str:
+    child = node.find(tag)
+    return "" if child is None or child.text is None else child.text.strip()
+
+
+def parse_search_import_xml(source: Path) -> list[dict[str, object]]:
+    """Liest XML im browser-search-export- oder search-shortcuts-Format."""
+    root = ET.parse(source).getroot()
+    rows: list[dict[str, object]] = []
+    if root.tag == "browser-search-export":
+        _, engines = parse_xml(source)
+        return engines
+    if root.tag != "search-shortcuts":
+        raise ValueError("Nicht unterstütztes XML-Format.")
+    if root.attrib.get("version") != "1":
+        raise ValueError("Nicht unterstützte XML-Version.")
+    for node in root.findall("shortcut"):
+        rows.append(
+            {
+                "keyword": node_text(node, "keyword"),
+                "url": node_text(node, "url"),
+                "short_name": node_text(node, "name"),
+                "input_encodings": node_text(node, "input-encodings") or "UTF-8",
+            }
+        )
+    default_node = root.find("default-search")
+    if default_node is not None:
+        default_row = {
+            "keyword": node_text(default_node, "keyword"),
+            "url": node_text(default_node, "url"),
+            "short_name": node_text(default_node, "name"),
+            "input_encodings": node_text(default_node, "input-encodings") or "UTF-8",
+        }
+        default_keyword = str(default_row["keyword"]).casefold()
+        if default_keyword and not any(
+            str(row.get("keyword", "")).casefold() == default_keyword for row in rows
+        ):
+            rows.append(default_row)
+    return rows
+
+
+def prepare_search_import(rows: list[dict[str, object]]) -> tuple[list[tuple[str, str]], int]:
+    candidates: list[tuple[str, str]] = []
+    skipped = 0
+    for row in rows:
+        is_active = row.get("is_active")
+        if is_active is not None:
+            try:
+                if int(is_active) == 2:
+                    skipped += 1
+                    continue
+            except (TypeError, ValueError):
+                pass
+        keyword = row.get("keyword")
+        keyword = keyword if isinstance(keyword, str) else ""
+        if not keyword.strip() or any(character.isspace() for character in keyword):
+            skipped += 1
+            continue
+        url = row.get("url")
+        url = url if isinstance(url, str) else ""
+        converted = convert_search_url(url)
+        if not validate_search_url(converted):
+            skipped += 1
+            continue
+        candidates.append((keyword, converted))
+    return candidates, skipped
+
+
+def merge_search_keywords(
+    existing: list[dict[str, object]], candidates: list[tuple[str, str]]
+) -> tuple[list[dict[str, object]], int, int]:
+    merged = [dict(item) for item in existing]
+    index: dict[str, int] = {}
+    for position, item in enumerate(merged):
+        keyword = item.get("keyword")
+        if isinstance(keyword, str):
+            index.setdefault(keyword.casefold(), position)
+    added = 0
+    updated = 0
+    for keyword, template in candidates:
+        key = keyword.casefold()
+        if key in index:
+            position = index[key]
+            item = dict(merged[position])
+            item["template"] = template
+            if not item.get("id"):
+                item["id"] = str(uuid.uuid4()).upper()
+            merged[position] = item
+            updated += 1
+        else:
+            merged.append(
+                {"id": str(uuid.uuid4()).upper(), "keyword": keyword, "template": template}
+            )
+            index[key] = len(merged) - 1
+            added += 1
+    return merged, added, updated
+
+
 def backup(profile: Path) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     base = profile / "Search-Migration-Backups"
@@ -172,7 +491,56 @@ def atomic_json_write(path: Path, value: object) -> None:
             os.unlink(temporary)
 
 
+def backup_search(
+    keywords: list[dict[str, object]],
+    plist_file: Path | None = None,
+    profile: Path | None = None,
+) -> Path:
+    root = Path(profile) if profile is not None else SEARCH_SUPPORT
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = root / "Search-Migration-Backups"
+    target = base / stamp
+    counter = 2
+    while target.exists():
+        target = base / f"{stamp}-{counter}"
+        counter += 1
+    target.mkdir(parents=True)
+    atomic_json_write(target / "search-keywords.json", keywords)
+    source_plist = Path(plist_file) if plist_file is not None else SEARCH_PLIST
+    if source_plist.is_file():
+        shutil.copy2(source_plist, target / "com.officecommun.search.plist")
+    return target
+
+
+def import_search_xml(
+    source: Path,
+    plist_file: Path | None = None,
+    profile: Path | None = None,
+) -> tuple[str, Path]:
+    rows = parse_search_import_xml(source)
+    if not rows:
+        raise ValueError("Die XML-Datei enthält keine gültigen Suchmaschinen.")
+    candidates, skipped = prepare_search_import(rows)
+    existing = read_search_keywords(plist_file)
+    backup_path = backup_search(existing, plist_file, profile)
+    merged, added, updated = merge_search_keywords(existing, candidates)
+    try:
+        write_search_keywords(merged, plist_file)
+    except Exception as error:
+        raise RuntimeError(
+            f"Import fehlgeschlagen ({type(error).__name__}: {error}).\n"
+            f"Das unveränderte Backup liegt hier: {backup_path}"
+        ) from error
+    message = (
+        f"Import abgeschlossen: {added} importiert, {updated} aktualisiert, "
+        f"{skipped} übersprungen. Backup: {backup_path}"
+    )
+    return message, backup_path
+
+
 def import_xml(profile: Path, source: Path) -> tuple[str, Path]:
+    if is_search_profile(profile):
+        return import_search_xml(source, profile=profile)
     provider, engines = parse_xml(source)
     if not engines:
         raise ValueError("Die XML-Datei enthält keine gültigen Suchmaschinen.")
@@ -299,7 +667,10 @@ class SearchMigrationApp(tk.Tk):
                 # Wichtig: den Browser-Root ablegen, nicht found[0] (= ein Profil).
                 # Sonst liefert profiles(root) in _on_browser_select nichts.
                 self.available_browsers.append((name, root))
-                self.browser_listbox.insert(END, f"{name} ({len(found)} Profile)")
+                if name == "Search":
+                    self.browser_listbox.insert(END, "Search (1 Profil)")
+                else:
+                    self.browser_listbox.insert(END, f"{name} ({len(found)} Profile)")
                 self.browser_listbox.itemconfig(END, fg="black")
             else:
                 self.available_browsers.append(None)
@@ -324,7 +695,7 @@ class SearchMigrationApp(tk.Tk):
         self.profile_listbox.delete(0, END)
 
         for profile in profiles(root):
-            self.profile_listbox.insert(END, profile.name)
+            self.profile_listbox.insert(END, "Standard" if is_search_profile(profile) else profile.name)
 
         if self.profile_listbox.size() > 0:
             self.profile_listbox.select_set(0)
@@ -351,6 +722,15 @@ class SearchMigrationApp(tk.Tk):
         # Suchmaschinen laden
         self.engines_listbox.delete(0, END)
         try:
+            if is_search_profile(profile):
+                rows = read_search_keywords()
+                for row in rows:
+                    keyword = row.get("keyword", "")
+                    template = row.get("template", "")
+                    self.engines_listbox.insert(END, f"{keyword}: {template}")
+                self.status_label.config(foreground="blue")
+                self.status_var.set(f"{len(rows)} Suchkürzel in {name} gefunden")
+                return
             _, rows = read_keywords(profile / "Web Data")
             for row in rows:
                 keyword = row.get("keyword", "")
