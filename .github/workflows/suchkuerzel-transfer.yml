@@ -5,11 +5,13 @@ on:
     paths:
       - "browser-suchmigration/app/**"
       - "browser-suchmigration/Suchkuerzel-Transfer.command"
+      - "browser-suchmigration/Sicheres-Migrationsskript/**"
       - ".github/workflows/suchkuerzel-transfer.yml"
   pull_request:
     paths:
       - "browser-suchmigration/app/**"
       - "browser-suchmigration/Suchkuerzel-Transfer.command"
+      - "browser-suchmigration/Sicheres-Migrationsskript/**"
       - ".github/workflows/suchkuerzel-transfer.yml"
   workflow_dispatch:
 
@@ -36,6 +38,8 @@ jobs:
         run: python main.py --self-test
         env:
           QT_QPA_PLATFORM: offscreen
+      - name: Migrationsskript-Tests
+        run: python -m unittest discover -s ../Sicheres-Migrationsskript -v
       - name: Plattformpaket bauen
         run: pyinstaller --noconfirm --clean SuchkuerzelTransfer.spec
       - uses: actions/upload-artifact@v4

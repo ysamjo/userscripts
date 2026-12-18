@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import os
+import plistlib
 import re
 import shutil
 import sqlite3
@@ -17,9 +18,12 @@ import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
+import ipaddress
 
 
 MAX_XML_SIZE = 750_000
@@ -44,6 +48,9 @@ BROWSERS = {
     },
 }
 FIELDS = ("short_name", "keyword", "url", "favicon_url", "suggest_url", "input_encodings")
+SEARCH_DOMAIN = "com.officecommun.search"
+SEARCH_KEYWORDS_KEY = "search.keywords"
+SEARCH_APP_PATH = Path("/Applications/Search.app")
 
 
 class TransferError(RuntimeError):
@@ -310,7 +317,387 @@ def search_item_from_preferences(data: Any) -> dict[str, str] | None:
     return item
 
 
+def is_search_profile(profile: dict[str, Any]) -> bool:
+    return profile.get("kind") == "search" or profile.get("browser_key") == "search"
+
+
+def search_support_dir() -> Path:
+    return Path.home() / "Library" / "Application Support" / "Search"
+
+
+def search_plist_file() -> Path:
+    return Path.home() / "Library" / "Preferences" / f"{SEARCH_DOMAIN}.plist"
+
+
+def search_profile_plist_path(profile: dict[str, Any]) -> Path:
+    raw = profile.get("plist_file") or profile.get("path")
+    return Path(raw) if raw else search_plist_file()
+
+
+def _decode_search_keywords(raw: Any) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = json.loads(bytes(raw).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return []
+    elif isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return []
+    if not isinstance(raw, list):
+        return []
+    result = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        keyword = str(item.get("keyword") or "").strip()
+        template = str(item.get("template") or "").strip()
+        if not keyword or not template:
+            continue
+        result.append(
+            {
+                "id": str(item.get("id") or ""),
+                "keyword": keyword,
+                "template": template,
+            }
+        )
+    return result
+
+
+def _read_search_keywords_file(path: Path, *, strict: bool = False) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    try:
+        with path.open("rb") as handle:
+            data = plistlib.load(handle)
+    except (OSError, ValueError, plistlib.InvalidFileException, expat.ExpatError) as error:
+        if strict:
+            raise TransferError(f"Die Search-Einstellungsdatei konnte nicht gelesen werden: {error}") from error
+        return []
+    if not isinstance(data, dict):
+        if strict:
+            raise TransferError("Ungültiges Format in der Search-Einstellungsdatei.")
+        return []
+    return _decode_search_keywords(data.get(SEARCH_KEYWORDS_KEY))
+
+
+def _read_search_keywords_live(*, strict: bool = False) -> list[dict[str, str]]:
+    try:
+        result = subprocess.run(
+            ["defaults", "export", SEARCH_DOMAIN, "-"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as error:
+        if strict:
+            raise TransferError(f"Search-Einstellungen konnten nicht über `defaults` gelesen werden: {error}") from error
+        return []
+    if result.returncode != 0:
+        stderr_text = result.stderr.decode("utf-8", errors="replace").strip()
+        # Fehlendes Domain-Objekt beim allerersten Start ist kein Fehler.
+        if not strict or "does not exist" in stderr_text.lower() or not SEARCH_PLIST_PATH.is_file():
+            return []
+        raise TransferError(f"Search-Einstellungen konnten nicht gelesen werden: {stderr_text or 'defaults export fehlgeschlagen'}")
+    if not result.stdout:
+        return []
+    try:
+        data = plistlib.loads(result.stdout)
+    except (ValueError, plistlib.InvalidFileException, expat.ExpatError) as error:
+        if strict:
+            raise TransferError(f"Search-Einstellungen konnten nicht geparst werden: {error}") from error
+        return []
+    if not isinstance(data, dict):
+        if strict:
+            raise TransferError("Ungültiges Format in den Search-Einstellungen.")
+        return []
+    return _decode_search_keywords(data.get(SEARCH_KEYWORDS_KEY))
+
+
+def read_search_shortcuts(profile: dict[str, Any], *, strict: bool = False) -> list[dict[str, str]]:
+    use_file = bool(profile.get("use_plist_file")) or sys.platform != "darwin"
+    path = search_profile_plist_path(profile)
+    if use_file:
+        return _read_search_keywords_file(path, strict=strict)
+    return _read_search_keywords_live(strict=strict)
+
+
+def _encode_search_keywords(items: Iterable[dict[str, str]]) -> bytes:
+    payload = [
+        {
+            "id": str(item.get("id") or ""),
+            "keyword": str(item.get("keyword") or ""),
+            "template": str(item.get("template") or ""),
+        }
+        for item in items
+    ]
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _write_search_keywords_file(path: Path, raw: bytes) -> None:
+    data: dict[str, Any] = {}
+    if path.is_file() and path.stat().st_size > 0:
+        try:
+            with path.open("rb") as handle:
+                loaded = plistlib.load(handle)
+        except (OSError, ValueError, plistlib.InvalidFileException, expat.ExpatError) as error:
+            raise TransferError(
+                f"Bestehende Search-Einstellungsdatei ist nicht lesbar und wird zum Schutz nicht überschrieben: {error}"
+            ) from error
+        if not isinstance(loaded, dict):
+            raise TransferError("Ungültiges Format in der Search-Einstellungsdatei.")
+        data = loaded
+    data[SEARCH_KEYWORDS_KEY] = raw
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        plistlib.dump(data, handle)
+    os.chmod(path, 0o600)
+
+
+def write_search_shortcuts(profile: dict[str, Any], items: Iterable[dict[str, str]]) -> None:
+    raw = _encode_search_keywords(items)
+    use_file = bool(profile.get("use_plist_file")) or sys.platform != "darwin"
+    if use_file:
+        _write_search_keywords_file(search_profile_plist_path(profile), raw)
+        return
+    try:
+        result = subprocess.run(
+            ["defaults", "write", SEARCH_DOMAIN, SEARCH_KEYWORDS_KEY, "-data", raw.hex()],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as error:
+        raise TransferError(f"Search-Einstellungen konnten nicht geschrieben werden: {error}") from error
+    if result.returncode != 0:
+        stderr_text = result.stderr.decode("utf-8", errors="replace").strip()
+        raise TransferError(stderr_text or "defaults write für Search ist fehlgeschlagen.")
+
+
+def _valid_search_hostname(hostname: str) -> bool:
+    if not hostname or any(ch.isspace() for ch in hostname):
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
+        return False
+    for label in hostname.split("."):
+        if not label or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(ch.isalnum() or ch in "-_" for ch in label):
+            return False
+    return True
+
+
+def _clean_query_string(query: str) -> str:
+    query = query.strip("?&")
+    segments = []
+    for segment in query.split("&"):
+        if not segment:
+            continue
+        if "=" in segment:
+            key, _, value = segment.partition("=")
+            if not key or value == "":
+                continue
+        segments.append(segment)
+    return "&".join(segments)
+
+
+def chromium_url_to_search_template(url: str) -> str | None:
+    value = str(url or "").strip()
+    if not value:
+        return None
+    value = value.replace("{google:baseURL}", "https://www.google.com/")
+    value = value.replace("{inputEncoding}", "UTF-8")
+    value = value.replace("{outputEncoding}", "UTF-8")
+    value = value.replace("{searchTerms}", "%s")
+    value = re.sub(r"\{[^}]+\}", "", value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    query = _clean_query_string(parts.query)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
+
+
+def search_keyword_accepts(keyword: str, template: str) -> bool:
+    stripped = str(keyword or "").strip()
+    if not stripped or re.search(r"\s", stripped):
+        return False
+    value = str(template or "").strip()
+    if not value:
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"}:
+        return False
+    if "%s" in parts.netloc:
+        return False
+    combined = parts.path + parts.query + parts.fragment
+    if combined.count("%s") != 1:
+        return False
+    try:
+        probe = urlsplit(value.replace("%s", "SEARCHWORDSGOHERE"))
+        hostname = probe.hostname or ""
+    except ValueError:
+        return False
+    if "SEARCHWORDSGOHERE" in probe.netloc or "%s" in probe.netloc:
+        return False
+    return _valid_search_hostname(hostname)
+
+
+def search_keyword_to_entry(item: dict[str, str]) -> dict[str, str] | None:
+    template = str(item.get("template") or "").strip()
+    keyword = str(item.get("keyword") or "").strip()
+    if not template or not keyword or "%s" not in template:
+        return None
+    try:
+        host = urlsplit(template.replace("%s", "SEARCHWORDSGOHERE")).hostname or ""
+    except ValueError:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    short_name = host or keyword
+    entry = {
+        "short_name": short_name,
+        "keyword": keyword,
+        "url": template.replace("%s", "{searchTerms}"),
+        "favicon_url": "",
+        "suggest_url": "",
+        "input_encodings": "UTF-8",
+    }
+    search_id = str(item.get("id") or "").strip()
+    if search_id:
+        entry["search_id"] = search_id
+    return entry
+
+
+def read_shortcuts_for_profile(profile: dict[str, Any]) -> list[dict[str, str]]:
+    if is_search_profile(profile):
+        entries = []
+        for item in read_search_shortcuts(profile):
+            entry = search_keyword_to_entry(item)
+            if entry:
+                entries.append(entry)
+        entries.sort(key=lambda entry: (entry["keyword"].casefold(), entry["short_name"].casefold()))
+        return entries
+    return read_shortcuts(Path(profile["path"]))
+
+
+def read_search_backup(path: Path) -> list[dict[str, str]]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return _decode_search_keywords(data)
+
+
+def backup_search(profile: dict[str, Any], label: str) -> Path:
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    destination = BACKUP_DIR / f"Search-Keywords-{safe_component(label)}-{stamp}.json"
+    destination.write_text(
+        json.dumps(read_search_shortcuts(profile, strict=True), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.chmod(destination, 0o600)
+    return destination
+
+
+def preview_for_profile(profile: dict[str, Any], entries: list[dict[str, str]]) -> dict[str, Any]:
+    if not is_search_profile(profile):
+        return preview(Path(profile["path"]), entries)
+    existing = {
+        item["keyword"].casefold(): dict(item)
+        for item in read_search_shortcuts(profile, strict=True)
+    }
+    result: dict[str, Any] = {
+        "added": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "conflicts": [],
+    }
+    for entry in entries:
+        keyword = str(entry.get("keyword") or "").strip()
+        template = chromium_url_to_search_template(entry.get("url", ""))
+        if not template or not search_keyword_accepts(keyword, template):
+            result["skipped"] += 1
+            continue
+        key = keyword.casefold()
+        current = existing.get(key)
+        if current is None:
+            existing[key] = {"keyword": keyword, "template": template}
+            result["added"] += 1
+        elif current["template"] == template:
+            result["unchanged"] += 1
+        else:
+            current["template"] = template
+            result["updated"] += 1
+    return result
+
+
+def entries_for_import_for_profile(
+    profile: dict[str, Any],
+    entries: list[dict[str, str]],
+    default_search: dict[str, str] | None,
+) -> list[dict[str, str]]:
+    if is_search_profile(profile):
+        return [dict(item) for item in entries]
+    return entries_for_import(Path(profile["path"]), entries, default_search)
+
+
+def apply_import_for_profile(
+    profile: dict[str, Any], entries: list[dict[str, str]]
+) -> tuple[dict[str, Any], Path]:
+    if not is_search_profile(profile):
+        return apply_import(Path(profile["path"]), profile["label"], entries)
+    existing = read_search_shortcuts(profile, strict=True)
+    backup_path = backup_search(profile, profile["label"])
+    merged = [dict(item) for item in existing]
+    by_keyword = {item["keyword"].casefold(): item for item in merged}
+    result: dict[str, Any] = {
+        "added": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "conflicts": [],
+    }
+    for entry in entries:
+        keyword = str(entry.get("keyword") or "").strip()
+        template = chromium_url_to_search_template(entry.get("url", ""))
+        if not template or not search_keyword_accepts(keyword, template):
+            result["skipped"] += 1
+            continue
+        key = keyword.casefold()
+        current = by_keyword.get(key)
+        if current is None:
+            preserved_id = str(entry.get("search_id") or "").strip()
+            item = {
+                "id": preserved_id or str(uuid.uuid4()).upper(),
+                "keyword": keyword,
+                "template": template,
+            }
+            merged.append(item)
+            by_keyword[key] = item
+            result["added"] += 1
+        elif current["template"] == template:
+            result["unchanged"] += 1
+        else:
+            current["template"] = template
+            result["updated"] += 1
+    write_search_shortcuts(profile, merged)
+    return result, backup_path
+
+
 def read_default_search(profile: dict[str, Any]) -> dict[str, str] | None:
+    if is_search_profile(profile):
+        return None
     preferences_path = profile["directory"] / "Preferences"
     try:
         preferences = json.loads(preferences_path.read_text(encoding="utf-8"))
@@ -413,6 +800,24 @@ def discover_profiles() -> list[dict[str, Any]]:
                     "count": count,
                 }
             )
+    if sys.platform == "darwin":
+        support = search_support_dir()
+        plist = search_plist_file()
+        if SEARCH_APP_PATH.exists() or plist.exists() or support.exists():
+            search_profile = {
+                "token": "search:default",
+                "browser_key": "search",
+                "kind": "search",
+                "label": "Search — Standard",
+                "directory": support,
+                "path": plist,
+                "domain": SEARCH_DOMAIN,
+            }
+            try:
+                search_profile["count"] = len(read_shortcuts_for_profile(search_profile))
+            except (OSError, TransferError, ValueError, sqlite3.Error):
+                search_profile["count"] = 0
+            result.append(search_profile)
     return result
 
 
@@ -648,6 +1053,10 @@ def backup(path: Path, label: str) -> Path:
 
 
 def browser_running(profile: dict[str, Any]) -> bool:
+    if is_search_profile(profile):
+        return subprocess.run(
+            ["pgrep", "-x", "Search"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode == 0
     process_name = BROWSERS[profile["browser_key"]]["process"]
     return subprocess.run(
         ["pgrep", "-x", process_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -655,6 +1064,10 @@ def browser_running(profile: dict[str, Any]) -> bool:
 
 
 def wait_until_import_ready(profile: dict[str, Any], require_closed: bool) -> None:
+    if is_search_profile(profile):
+        while browser_running(profile):
+            ask_retry_locked(profile["label"])
+        return
     while True:
         if require_closed and browser_running(profile):
             ask_retry_locked(profile["label"])
@@ -668,7 +1081,9 @@ def wait_until_import_ready(profile: dict[str, Any], require_closed: bool) -> No
             ask_retry_locked(profile["label"])
 
 
-def search_settings_command(profile: dict[str, Any]) -> list[str]:
+def search_settings_command(profile: dict[str, Any]) -> list[str] | None:
+    if is_search_profile(profile):
+        return None
     browser_key = profile["browser_key"]
     settings_url = "brave://settings/search" if browser_key == "brave" else "chrome://settings/search"
     profile_argument = f"--profile-directory={profile['directory'].name}"
@@ -683,7 +1098,9 @@ def search_settings_command(profile: dict[str, Any]) -> list[str]:
 
 
 def open_search_settings(profile: dict[str, Any]) -> None:
-    subprocess.run(search_settings_command(profile), check=False)
+    command = search_settings_command(profile)
+    if command:
+        subprocess.run(command, check=False)
 
 
 def values_for(item: dict[str, str], now: int) -> dict[str, Any]:
@@ -767,25 +1184,30 @@ def choose_profile(profiles: list[dict[str, Any]], purpose: str) -> dict[str, An
 
 def export_flow(profiles: list[dict[str, Any]]) -> None:
     profile = choose_profile(profiles, "Quellprofil für den XML-Export auswählen:")
-    shortcuts = read_shortcuts(profile["path"])
-    default_search = choose_default_search(profile)
+    shortcuts = read_shortcuts_for_profile(profile)
+    default_search = None if is_search_profile(profile) else choose_default_search(profile)
     date = dt.date.today().isoformat()
     filename = f"Suchkuerzel-{safe_component(profile['label'])}-{date}.xml"
     destination = choose_save_path(filename)
     destination.write_text(
         to_xml(shortcuts, profile["label"], default_search), encoding="utf-8"
     )
+    default_line = (
+        f"Standardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
+        if default_search
+        else "Standardsuche: nicht verfügbar (Search exportiert nur Kürzel)\n"
+        if is_search_profile(profile)
+        else "Standardsuche: keine erkannt\n"
+    )
     alert(
         "Export abgeschlossen",
-        f"{len(shortcuts)} Suchkürzel gespeichert\n"
-        f"Standardsuche: {default_search['short_name']} ({default_search['keyword']})\n\n"
-        f"{destination}",
+        f"{len(shortcuts)} Suchkürzel gespeichert\n{default_line}\n{destination}",
     )
 
 
 def firefox_export_flow(profiles: list[dict[str, Any]]) -> None:
-    profile = choose_profile(profiles, "Chrome-/Brave-Quellprofil für Firefox auswählen:")
-    shortcuts = read_shortcuts(profile["path"])
+    profile = choose_profile(profiles, "Quellprofil für Firefox auswählen:")
+    shortcuts = read_shortcuts_for_profile(profile)
     if not shortcuts:
         raise TransferError("Dieses Profil enthält keine aktiven eigenen Suchkürzel.")
     date = dt.date.today().isoformat()
@@ -807,40 +1229,60 @@ def firefox_export_flow(profiles: list[dict[str, Any]]) -> None:
 def import_flow(profiles: list[dict[str, Any]]) -> None:
     profile = choose_profile(profiles, "Zielprofil für den XML-Import auswählen:")
     xml_path = choose_xml_file()
-    entries, default_search = parse_transfer_xml(xml_path.read_text(encoding="utf-8"))
-    entries = entries_for_import(profile["path"], entries, default_search)
-    result = preview(profile["path"], entries)
+    entries, xml_default_search = parse_transfer_xml(xml_path.read_text(encoding="utf-8"))
+    target_is_search = is_search_profile(profile)
+    default_search = None if target_is_search else xml_default_search
+    entries = entries_for_import_for_profile(profile, entries, default_search)
+    result = preview_for_profile(profile, entries)
     if result["conflicts"]:
         raise TransferError("Geschützte oder doppelte Kürzel kollidieren: " + ", ".join(result["conflicts"][:5]))
-    default_message = (
-        f"\nStandardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
-        if default_search
-        else "\nStandardsuche: nicht in dieser XML enthalten\n"
-    )
+    skipped = result.get("skipped", 0)
+    skipped_line = f"\n{skipped} übersprungen (nicht unterstützte URL oder Kürzel)" if skipped else ""
+    if target_is_search:
+        default_message = (
+            f"\nStandardsuche ({xml_default_search['short_name']}) wird in Search nicht automatisch geändert.\n"
+            if xml_default_search
+            else "\nStandardsuche: nicht in dieser XML enthalten\n"
+        )
+    else:
+        default_message = (
+            f"\nStandardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
+            if default_search
+            else "\nStandardsuche: nicht in dieser XML enthalten\n"
+        )
     confirm(
         "Import bestätigen",
         f"Ziel: {profile['label']}\n\n{result['added']} neu\n{result['updated']} zu aktualisieren\n"
-        f"{result['unchanged']} unverändert\n{default_message}\n"
+        f"{result['unchanged']} unverändert{skipped_line}\n{default_message}\n"
         "Nichts wird gelöscht. Vorher werden Sicherungen erstellt.",
         "Importieren",
     )
-    wait_until_import_ready(profile, require_closed=bool(default_search))
-    final, backup_path = apply_import(profile["path"], profile["label"], entries)
-    default_finish = (
-        f"\n\nAls Nächstes öffnet sich die Browser-Einstellung. Dort bitte „{default_search['short_name']}“ als Standardsuche auswählen."
-        if default_search
-        else ""
-    )
+    wait_until_import_ready(profile, require_closed=bool(default_search) or is_search_profile(profile))
+    final, backup_path = apply_import_for_profile(profile, entries)
+    if is_search_profile(profile):
+        finish_note = (
+            "\n\nSearch kann jetzt gestartet werden. Die Standardsuche wählst du bei Bedarf "
+            "unter Search > Settings > General."
+        )
+    elif default_search:
+        finish_note = (
+            f"\n\nAls Nächstes öffnet sich die Browser-Einstellung. Dort bitte „{default_search['short_name']}“ als Standardsuche auswählen."
+        )
+    else:
+        finish_note = ""
+    final_skipped = final.get("skipped", 0)
+    skipped_final = f", {final_skipped} übersprungen" if final_skipped else ""
     alert(
         "Import abgeschlossen",
-        f"{final['added']} neu, {final['updated']} aktualisiert.\n\n"
-        f"Sicherung:\n{backup_path}{default_finish}",
+        f"{final['added']} neu, {final['updated']} aktualisiert{skipped_final}.\n\n"
+        f"Sicherung:\n{backup_path}{finish_note}",
     )
     if default_search:
         open_search_settings(profile)
 
 
 def self_test() -> None:
+    global BACKUP_DIR
     with tempfile.TemporaryDirectory() as temp_dir:
         profile_dir = Path(temp_dir)
         db_path = profile_dir / "Web Data"
@@ -901,6 +1343,157 @@ def self_test() -> None:
         finally:
             locker.rollback()
             locker.close()
+
+        old_backup_dir = BACKUP_DIR
+        search_root = profile_dir / "search"
+        search_root.mkdir()
+        plist_path = search_root / "com.officecommun.search.plist"
+        BACKUP_DIR = search_root / "backups"
+        try:
+            search_profile = {
+                "token": "search:default",
+                "browser_key": "search",
+                "kind": "search",
+                "label": "Search — Standard",
+                "directory": search_root,
+                "path": plist_path,
+                "domain": SEARCH_DOMAIN,
+                "use_plist_file": True,
+            }
+            assert is_search_profile(search_profile)
+            assert read_default_search(search_profile) is None
+            assert search_settings_command(search_profile) is None
+
+            google = chromium_url_to_search_template(
+                "https://www.google.com/search?q={searchTerms}"
+            )
+            assert google == "https://www.google.com/search?q=%s", google
+            base = chromium_url_to_search_template(
+                "{google:baseURL}search?q={searchTerms}&ie={inputEncoding}&oe={outputEncoding}"
+            )
+            assert base == "https://www.google.com/search?q=%s&ie=UTF-8&oe=UTF-8", base
+            assert search_keyword_accepts("yt", google)
+            assert not search_keyword_accepts("two words", google)
+            assert not search_keyword_accepts("yt", "brave://settings/search?q=%s")
+            assert not search_keyword_accepts("yt", "https://%s.example/?q=%s")
+            assert not search_keyword_accepts("yt", "https://example.test/")
+            assert not search_keyword_accepts("yt", "https://example.test/?q=%s&r=%s")
+            assert search_keyword_accepts("q", "https://example.test/?%s")
+            assert search_keyword_accepts("v6", "http://[::1]:8080/search?q=%s")
+            assert search_keyword_accepts("semi", "https://example.test/search;q=%s")
+            assert chromium_url_to_search_template("https://[bad/?q={searchTerms}") is None
+            assert not search_keyword_accepts("badhost", "https://exa mple.com/?q=%s")
+            assert not search_keyword_accepts("badhost2", "https://example..com/?q=%s")
+
+            # Duplicate incoming keywords: preview and apply must match, and JSON restore preserves UUIDs.
+            dup_entries = [
+                {"short_name": "Dup1", "keyword": "dup", "url": "https://a.example/?q={searchTerms}", "favicon_url": "", "suggest_url": "", "input_encodings": "UTF-8"},
+                {"short_name": "Dup2", "keyword": "DUP", "url": "https://b.example/?q={searchTerms}", "favicon_url": "", "suggest_url": "", "input_encodings": "UTF-8"},
+            ]
+            dup_preview = preview_for_profile(search_profile, dup_entries)
+            assert dup_preview["added"] == 1 and dup_preview["updated"] == 1, dup_preview
+
+            restore_profile = dict(search_profile, path=Path(temp_dir) / "restore.plist")
+            restored_entries = [
+                search_keyword_to_entry({"id": "22222222-2222-4222-8222-222222222222", "keyword": "res", "template": "https://example.test/?q=%s"})
+            ]
+            apply_import_for_profile(restore_profile, [e for e in restored_entries if e])
+            restored_items = read_search_shortcuts(restore_profile)
+            assert restored_items[0]["id"] == "22222222-2222-4222-8222-222222222222"
+
+            # Corrupt plist must never be silently overwritten on write/import.
+            corrupt_plist = Path(temp_dir) / "corrupt.plist"
+            corrupt_plist.write_text("<?xml version='1.0'?><plist><broken", encoding="utf-8")
+            corrupt_profile = dict(search_profile, path=corrupt_plist)
+            assert read_search_shortcuts(corrupt_profile) == []
+            try:
+                read_search_shortcuts(corrupt_profile, strict=True)
+                raise AssertionError("strict read must reject corrupt plist")
+            except TransferError:
+                pass
+            try:
+                write_search_shortcuts(corrupt_profile, [])
+                raise AssertionError("write must refuse to overwrite corrupt plist")
+            except TransferError:
+                pass
+
+            converted = search_keyword_to_entry(
+                {"id": "X", "keyword": "yt", "template": google}
+            )
+            assert converted is not None
+            assert converted["url"] == "https://www.google.com/search?q={searchTerms}"
+            assert converted["short_name"] == "google.com"
+            assert converted["input_encodings"] == "UTF-8"
+            assert converted["favicon_url"] == ""
+            assert converted["suggest_url"] == ""
+
+            write_search_shortcuts(
+                search_profile,
+                [
+                    {
+                        "id": "11111111-1111-4111-8111-111111111111",
+                        "keyword": "yt",
+                        "template": "https://old.example/?q=%s",
+                    }
+                ],
+            )
+            stored = read_search_shortcuts(search_profile)
+            assert len(stored) == 1 and stored[0]["id"].startswith("11111111")
+
+            entries = [
+                {
+                    "short_name": "YouTube",
+                    "keyword": "YT",
+                    "url": "https://www.youtube.com/results?search_query={searchTerms}",
+                    "favicon_url": "",
+                    "suggest_url": "",
+                    "input_encodings": "UTF-8",
+                },
+                {
+                    "short_name": "GitHub",
+                    "keyword": "gh",
+                    "url": "https://github.com/search?q={searchTerms}",
+                    "favicon_url": "",
+                    "suggest_url": "",
+                    "input_encodings": "UTF-8",
+                },
+                {
+                    "short_name": "Bad",
+                    "keyword": "brave",
+                    "url": "brave://settings?q={searchTerms}",
+                    "favicon_url": "",
+                    "suggest_url": "",
+                    "input_encodings": "UTF-8",
+                },
+            ]
+            result = preview_for_profile(search_profile, entries)
+            assert result["added"] == 1 and result["updated"] == 1 and result["skipped"] == 1, result
+            assert result["unchanged"] == 0 and result["conflicts"] == []
+
+            final, backup_path = apply_import_for_profile(search_profile, entries)
+            assert final["added"] == 1 and final["updated"] == 1 and final["skipped"] == 1, final
+            assert backup_path.is_file() and backup_path.suffix == ".json"
+            merged = read_search_shortcuts(search_profile)
+            assert len(merged) == 2
+            by_kw = {item["keyword"].casefold(): item for item in merged}
+            assert by_kw["yt"]["id"] == "11111111-1111-4111-8111-111111111111"
+            assert by_kw["yt"]["template"] == "https://www.youtube.com/results?search_query=%s"
+            assert by_kw["gh"]["id"] != ""
+            assert by_kw["gh"]["id"] == by_kw["gh"]["id"].upper()
+            assert len(by_kw["gh"]["id"]) == 36
+
+            assert read_search_backup(backup_path)[0]["id"].startswith("11111111")
+
+            search_entries = read_shortcuts_for_profile(search_profile)
+            assert {entry["keyword"] for entry in search_entries} == {"yt", "gh"}
+            search_xml = to_xml(search_entries, "Search", None)
+            parsed_search, parsed_search_default = parse_transfer_xml(search_xml)
+            assert parsed_search_default is None
+            assert {item["keyword"] for item in parsed_search} == {"yt", "gh"}
+            restored = entries_for_import_for_profile(search_profile, parsed_search, None)
+            assert len(restored) == 2
+        finally:
+            BACKUP_DIR = old_backup_dir
     print("Selbsttest erfolgreich")
 
 
@@ -911,19 +1504,19 @@ def main() -> int:
     try:
         profiles = discover_profiles()
         if not profiles:
-            raise TransferError("Keine verwendbaren Chrome- oder Brave-Profile gefunden.")
+            raise TransferError("Keine verwendbaren Browser-Profile gefunden.")
         action = choose_from_list(
             "Suchkürzel-Transfer",
             "Was möchtest du tun?",
             [
                 "Als XML exportieren",
-                "Aus XML in Chrome/Brave importieren",
+                "Aus XML in Browser/Search importieren",
                 "Für Firefox exportieren",
             ],
         )
         if action == "Als XML exportieren":
             export_flow(profiles)
-        elif action == "Aus XML in Chrome/Brave importieren":
+        elif action == "Aus XML in Browser/Search importieren":
             import_flow(profiles)
         else:
             firefox_export_flow(profiles)
