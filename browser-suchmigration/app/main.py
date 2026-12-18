@@ -63,12 +63,13 @@ def browser_roots() -> dict[str, dict[str, object]]:
     }
 
 
-def process_is_running(executable: str) -> bool:
+def process_is_running(executable: str, exact: bool = False) -> bool:
     if sys.platform == "win32":
         result = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {executable}", "/NH"], capture_output=True, text=True)
         return executable.casefold() in result.stdout.casefold()
     if sys.platform == "darwin":
-        return subprocess.run(["pgrep", "-f", executable], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        args = ["pgrep", "-x", executable] if exact else ["pgrep", "-f", executable]
+        return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     proc = Path("/proc")
     if proc.is_dir():
         for entry in proc.iterdir():
@@ -79,7 +80,8 @@ def process_is_running(executable: str) -> bool:
                 except OSError:
                     continue
         return False
-    return subprocess.run(["pgrep", "-f", executable], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    args = ["pgrep", "-x", executable] if exact else ["pgrep", "-f", executable]
+    return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def load_transfer():
@@ -172,10 +174,15 @@ def load_transfer():
             return "profile", candidate_profiles[labels.index(choice)]
         return choice, None
 
+    def browser_label(browser_key: str) -> str:
+        if browser_key in module.BROWSERS:
+            return str(module.BROWSERS[browser_key]["label"])
+        return "Search" if browser_key == "search" else browser_key
+
     def choose_browser(profiles, purpose: str, allow_firefox: bool = False) -> str:
         keys = list(dict.fromkeys(str(profile["browser_key"]) for profile in profiles))
         choices = [
-            f"{module.BROWSERS[key]['label']} ({sum(profile['browser_key'] == key for profile in profiles)} {'Profil' if sum(profile['browser_key'] == key for profile in profiles) == 1 else 'Profile'})"
+            f"{browser_label(key)} ({sum(profile['browser_key'] == key for profile in profiles)} {'Profil' if sum(profile['browser_key'] == key for profile in profiles) == 1 else 'Profile'})"
             for key in keys
         ]
         if allow_firefox:
@@ -187,7 +194,7 @@ def load_transfer():
     def choose_browser_profile(profiles, browser_key: str, purpose: str):
         matching = [profile for profile in profiles if profile["browser_key"] == browser_key]
         if not matching:
-            raise module.TransferError(f"Für {module.BROWSERS[browser_key]['label']} wurde kein zugängliches Profil gefunden.")
+            raise module.TransferError(f"Für {browser_label(browser_key)} wurde kein zugängliches Profil gefunden.")
         if len(matching) == 1:
             return matching[0]
         return choose_profile(matching, purpose)
@@ -239,21 +246,37 @@ def load_transfer():
     module.confirm = confirm
     module.alert = alert
     module.ask_retry_locked = ask_retry_locked
-    module.browser_running = lambda profile: process_is_running(module.BROWSERS[profile["browser_key"]]["process"])
-    module.open_search_settings = lambda profile: QDesktopServices.openUrl(QUrl(module.BROWSERS[profile["browser_key"]]["settings"]))
+    def browser_running(profile) -> bool:
+        if module.is_search_profile(profile):
+            return process_is_running("Search", exact=True)
+        return process_is_running(module.BROWSERS[profile["browser_key"]]["process"])
+
+    def open_search_settings(profile) -> None:
+        if module.is_search_profile(profile):
+            return
+        QDesktopServices.openUrl(QUrl(module.BROWSERS[profile["browser_key"]]["settings"]))
+
+    module.browser_running = browser_running
+    module.open_search_settings = open_search_settings
 
     def export_xml_flow(source, entries) -> None:
-        default_search = module.read_default_search(source) or module.choose_default_search(source)
+        default_search = module.read_default_search(source)
+        if default_search is None and not module.is_search_profile(source):
+            default_search = module.choose_default_search(source)
         date = module.dt.date.today().isoformat()
         filename = f"Suchkuerzel-{module.safe_component(source['label'])}-{date}.xml"
         destination = choose_save_path(filename)
         destination.write_text(module.to_xml(entries, source["label"], default_search), encoding="utf-8")
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(destination.parent)))
+        default_line = (
+            f"Standardsuche: {default_search['short_name']} ({default_search['keyword']})\n\n"
+            if default_search
+            else "Standardsuche: nicht verfügbar\n\n"
+        )
         alert(
             "XML-Export abgeschlossen",
             f"Von {source['label']} exportiert:\n{len(entries)} Suchkürzel gespeichert\n\n"
-            f"Standardsuche: {default_search['short_name']} ({default_search['keyword']})\n\n"
-            f"Datei:\n{destination}",
+            f"{default_line}Datei:\n{destination}",
         )
 
     def export_firefox_flow(source, entries) -> None:
@@ -269,15 +292,15 @@ def load_transfer():
         )
 
     def firefox_export_flow(profiles) -> None:
-        source = choose_profile(profiles, "Chrome-/Brave-Quellprofil für Firefox auswählen:")
-        entries = module.read_shortcuts(source["path"])
+        source = choose_profile(profiles, "Quellprofil für Firefox auswählen:")
+        entries = module.read_shortcuts_for_profile(source)
         if not entries:
             raise module.TransferError("Dieses Profil enthält keine aktiven eigenen Suchkürzel.")
         export_firefox_flow(source, entries)
 
     def export_flow(profiles) -> None:
         source = choose_profile(profiles, "Quellprofil für den XML-Export auswählen:")
-        entries = module.read_shortcuts(source["path"])
+        entries = module.read_shortcuts_for_profile(source)
         if not entries:
             raise module.TransferError("Dieses Profil enthält keine aktiven eigenen Suchkürzel.")
         export_xml_flow(source, entries)
@@ -286,10 +309,15 @@ def load_transfer():
         xml_path = choose_xml_file()
         entries, default_search = module.parse_transfer_xml(xml_path.read_text(encoding="utf-8"))
         target = choose_profile(profiles, "Zielprofil für den XML-Import auswählen:")
-        entries = module.entries_for_import(target["path"], entries, default_search)
-        result = module.preview(target["path"], entries)
+        target_is_search = module.is_search_profile(target)
+        if target_is_search:
+            default_search = None
+        entries = module.entries_for_import_for_profile(target, entries, default_search)
+        result = module.preview_for_profile(target, entries)
         if result["conflicts"]:
             raise module.TransferError("Geschützte oder mehrdeutige Kürzel-Kollisionen: " + ", ".join(result["conflicts"][:5]))
+        skipped = result.get("skipped", 0)
+        skipped_line = f"{skipped} übersprungen (nicht unterstützte URL oder Kürzel)\n" if skipped else ""
         default_message = (
             f"\nStandardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
             if default_search
@@ -298,20 +326,28 @@ def load_transfer():
         confirm(
             "Import bestätigen",
             f"Ziel: {target['label']}\n\n{result['added']} neu\n{result['updated']} zu aktualisieren\n"
-            f"{result['unchanged']} unverändert\n{default_message}\n"
+            f"{result['unchanged']} unverändert\n{skipped_line}{default_message}\n"
             "Nichts wird gelöscht. Vorher wird eine Sicherung des Zielprofils erstellt.",
             "Importieren",
         )
-        module.wait_until_import_ready(target, require_closed=bool(default_search))
-        final, backup_path = module.apply_import(target["path"], target["label"], entries)
-        default_finish = (
-            f"\n\nAls Nächstes öffnen sich die Browser-Einstellungen. Dort bitte „{default_search['short_name']}“ als Standardsuche auswählen."
-            if default_search
-            else ""
-        )
+        module.wait_until_import_ready(target, require_closed=bool(default_search) or target_is_search)
+        final, backup_path = module.apply_import_for_profile(target, entries)
+        if target_is_search:
+            default_finish = (
+                "\n\nSearch kann jetzt gestartet werden. Die Standardsuche wählst du bei Bedarf "
+                "unter Search > Settings > General."
+            )
+        elif default_search:
+            default_finish = (
+                f"\n\nAls Nächstes öffnen sich die Browser-Einstellungen. Dort bitte „{default_search['short_name']}“ als Standardsuche auswählen."
+            )
+        else:
+            default_finish = ""
+        final_skipped = final.get("skipped", 0)
+        skipped_final = f", {final_skipped} übersprungen" if final_skipped else ""
         alert(
             "Import abgeschlossen",
-            f"{final['added']} neu, {final['updated']} aktualisiert, {final['unchanged']} unverändert.\n\n"
+            f"{final['added']} neu, {final['updated']} aktualisiert{skipped_final}, {final['unchanged']} unverändert.\n\n"
             f"Sicherung:\n{backup_path}{default_finish}",
         )
         if default_search:
@@ -319,29 +355,43 @@ def load_transfer():
 
     def restore_flow(profiles) -> None:
         target = choose_profile(profiles, "Zielprofil für die Wiederherstellung auswählen:")
-        filename, _ = QFileDialog.getOpenFileName(None, "Suchkürzel-Sicherung auswählen", str(module.BACKUP_DIR), "SQLite-Sicherung (*.sqlite)")
+        filename, _ = QFileDialog.getOpenFileName(
+            None,
+            "Suchkürzel-Sicherung auswählen",
+            str(module.BACKUP_DIR),
+            "Suchkürzel-Sicherung (*.sqlite *.json)",
+        )
         if not filename:
             raise module.Cancelled
         backup_path = Path(filename)
         try:
-            entries = module.read_shortcuts(backup_path)
-        except (OSError, sqlite3.Error, module.TransferError) as error:
+            if backup_path.suffix.lower() == ".json":
+                items = module.read_search_backup(backup_path)
+                entries = [entry for entry in (module.search_keyword_to_entry(item) for item in items) if entry]
+            else:
+                entries = module.read_shortcuts(backup_path)
+        except (OSError, ValueError, sqlite3.Error, module.TransferError) as error:
             raise module.TransferError("Die ausgewählte Datei ist keine lesbare Suchkürzel-Sicherung.") from error
         if not entries:
             raise module.TransferError("Die Sicherung enthält keine eigenen Suchkürzel.")
-        result = module.preview(target["path"], entries)
+        result = module.preview_for_profile(target, entries)
         if result["conflicts"]:
             raise module.TransferError("Geschützte oder doppelte Kürzel kollidieren: " + ", ".join(result["conflicts"][:5]))
+        skipped = result.get("skipped", 0)
+        skipped_line = f"{skipped} übersprungen\n" if skipped else ""
         confirm(
             "Sicherung wiederherstellen",
-            f"Ziel: {target['label']}\nSicherung: {backup_path.name}\n\n{result['added']} neu\n{result['updated']} werden zurückgesetzt\n{result['unchanged']} unverändert\n\nAndere Profil- und Browserdaten bleiben unberührt.",
+            f"Ziel: {target['label']}\nSicherung: {backup_path.name}\n\n{result['added']} neu\n{result['updated']} werden zurückgesetzt\n"
+            f"{result['unchanged']} unverändert\n{skipped_line}\nAndere Profil- und Browserdaten bleiben unberührt.",
             "Wiederherstellen",
         )
         module.wait_until_import_ready(target, require_closed=True)
-        final, current_backup = module.apply_import(target["path"], target["label"], entries)
+        final, current_backup = module.apply_import_for_profile(target, entries)
+        final_skipped = final.get("skipped", 0)
+        skipped_final = f", {final_skipped} übersprungen" if final_skipped else ""
         alert(
             "Wiederherstellung abgeschlossen",
-            f"{final['added']} neu, {final['updated']} zurückgesetzt, {final['unchanged']} unverändert.\n\nSicherung des vorherigen Stands:\n{current_backup}",
+            f"{final['added']} neu, {final['updated']} zurückgesetzt{skipped_final}, {final['unchanged']} unverändert.\n\nSicherung des vorherigen Stands:\n{current_backup}",
         )
 
     def direct_transfer_flow(profiles) -> None:
@@ -355,7 +405,7 @@ def load_transfer():
             restore_flow(profiles)
             return
 
-        entries = module.read_shortcuts(source["path"])
+        entries = module.read_shortcuts_for_profile(source)
         if not entries:
             raise module.TransferError(f"Im Quellprofil {source['label']} gibt es keine eigenen Suchkürzel.")
 
@@ -371,13 +421,16 @@ def load_transfer():
             if target["path"] == source["path"]:
                 raise module.TransferError("Quell- und Zielprofil dürfen nicht identisch sein.")
 
+        target_is_search = module.is_search_profile(target)
         # Standardsuche nur übernehmen, wenn die Quelle überhaupt eine hat. Sonst bleibt die
         # Standardsuche des Zielprofils unangetastet, statt eine erfundene einzutragen.
-        default_search = module.read_default_search(source)
-        import_entries = module.entries_for_import(target["path"], entries, default_search)
-        result = module.preview(target["path"], import_entries)
+        default_search = None if target_is_search else module.read_default_search(source)
+        import_entries = module.entries_for_import_for_profile(target, entries, default_search)
+        result = module.preview_for_profile(target, import_entries)
         if result["conflicts"]:
             raise module.TransferError("Geschützte oder mehrdeutige Kürzel-Kollisionen: " + ", ".join(result["conflicts"][:5]))
+        skipped = result.get("skipped", 0)
+        skipped_line = f"{skipped} übersprungen (nicht unterstützte URL oder Kürzel)\n" if skipped else ""
 
         default_info = (
             f"\nStandardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
@@ -388,21 +441,29 @@ def load_transfer():
             "Übertragung bestätigen",
             f"Von: {source['label']}\nNach: {target['label']}\n\n"
             f"{result['added']} neu\n{result['updated']} aktualisiert\n"
-            f"{result['unchanged']} unverändert{default_info}\n\n"
+            f"{result['unchanged']} unverändert\n{skipped_line}{default_info}\n\n"
             "Nichts wird gelöscht. Vorher wird eine Sicherung des Zielprofils erstellt.",
             "Übertragen",
         )
         module.wait_until_import_ready(target, require_closed=True)
-        final, backup_path = module.apply_import(target["path"], target["label"], import_entries)
-        default_note = (
-            f"\n\nÖffne im Zielbrowser die Sucheinstellungen und wähle dort „{default_search['short_name']}“ als Standardsuche."
-            if default_search
-            else ""
-        )
+        final, backup_path = module.apply_import_for_profile(target, import_entries)
+        if target_is_search:
+            default_note = (
+                "\n\nSearch kann jetzt gestartet werden. Die Standardsuche wählst du bei Bedarf "
+                "unter Search > Settings > General."
+            )
+        elif default_search:
+            default_note = (
+                f"\n\nÖffne im Zielbrowser die Sucheinstellungen und wähle dort „{default_search['short_name']}“ als Standardsuche."
+            )
+        else:
+            default_note = ""
+        final_skipped = final.get("skipped", 0)
+        skipped_final = f", {final_skipped} übersprungen" if final_skipped else ""
         alert(
             "Übertragung abgeschlossen",
             f"Von {source['label']} nach {target['label']} übertragen:\n"
-            f"{final['added']} neu, {final['updated']} aktualisiert, {final['unchanged']} unverändert.\n\n"
+            f"{final['added']} neu, {final['updated']} aktualisiert, {final['unchanged']} unverändert{skipped_final}.\n\n"
             f"Sicherung des Zielprofils:\n{backup_path}{default_note}",
         )
         if default_search:
