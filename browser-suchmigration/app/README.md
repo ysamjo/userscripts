@@ -6,6 +6,7 @@ Desktop-App zum Sichern und Übertragen eigener Suchkürzel in Chromium-Browsern
 
 - Google Chrome, Brave, Microsoft Edge, Vivaldi und Chromium auf Windows, macOS und Linux
 - Ego Lite auf macOS
+- Search (`driceroland/Search`, `com.officecommun.search`) auf macOS als Quelle und Ziel; bestehende Kürzel behalten ihre UUID, ungültige URLs oder Kürzel mit Leerzeichen werden übersprungen
 - Firefox erhält Suchkürzel über eine exportierte Lesezeichen-HTML-Datei. Ein direkter Firefox-Datenbankimport wird nicht vorgenommen.
 
 Die App erkennt übliche Profilordner automatisch. Über „Profilordner manuell auswählen“ lassen sich abweichende Installationspfade und Linux-Flatpak-Profile angeben; dazu den konkreten `Default`- oder `Profile N`-Ordner mit der Datei `Web Data` auswählen.
@@ -21,7 +22,9 @@ Die App erkennt übliche Profilordner automatisch. Über „Profilordner manuell
 - Profile über den üblichen Browserpfad erkennen oder manuell auswählen
 - Standardsuche aus der Quelle in der Zielprofil-Datenbank verfügbar machen, sofern die Quelle eine hat; die Auswahl als Standardsuche bestätigt der Nutzer anschließend im Browser
 
-Der Zielbrowser muss für den Import vollständig beendet sein. Das Programm bricht bei geschützten oder mehrdeutigen Kürzel-Kollisionen ab. Backups liegen unter `Documents/Suchkuerzel-Backups`.
+Der Zielbrowser muss für den Import vollständig beendet sein. Das Programm bricht bei geschützten oder mehrdeutigen Kürzel-Kollisionen ab. Backups liegen unter `Documents/Suchkuerzel-Backups`: SQLite-Sicherungen für Chromium-Browser und JSON-Sicherungen für Search. Beim Wiederherstellen werden sowohl `.sqlite`- als auch `.json`-Sicherungen akzeptiert.
+
+Für Search wird die Applikation vor dem Schreiben exakt über `pgrep -x Search` geprüft; nach dem Import kann Search neu gestartet und die Standardsuche bei Bedarf unter Search › Settings › General gewählt werden. Search-Exporte enthalten keine Standardsuche.
 
 ### macOS: Zugriff auf Browserprofile
 
