@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import ipaddress
 import json
 import os
 import plistlib
@@ -25,8 +26,9 @@ import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 
 HOME = Path.home()
@@ -47,8 +49,7 @@ def die(message: str) -> None:
 
 
 def is_search_root(path: Path) -> bool:
-    candidate = Path(path)
-    return candidate == SEARCH_SUPPORT or candidate.name == "Search"
+    return Path(path) == SEARCH_SUPPORT
 
 
 def is_search_profile(profile: Path) -> bool:
@@ -56,6 +57,8 @@ def is_search_profile(profile: Path) -> bool:
 
 
 def search_available(root: Path | None = None, plist_file: Path | None = None) -> bool:
+    if sys.platform != "darwin" and plist_file is None:
+        return False
     plist = Path(plist_file) if plist_file is not None else SEARCH_PLIST
     if root is not None and Path(root) != SEARCH_SUPPORT:
         return Path(root).is_dir()
@@ -185,26 +188,51 @@ def read_keywords(web_data: Path) -> tuple[list[str], list[dict[str, object]]]:
     return columns, rows
 
 
-def read_search_keywords(plist_file: Path | None = None) -> list[dict[str, object]]:
+def read_search_keywords(
+    plist_file: Path | None = None,
+    *,
+    strict: bool = False,
+) -> list[dict[str, object]]:
     """Liest Search-Suchkürzel aus `search.keywords` (Live oder Plist-Datei)."""
     if plist_file is not None:
         source = Path(plist_file)
         if not source.is_file():
             return []
-        raw_plist = source.read_bytes()
-    else:
-        result = subprocess.run(
-            ["defaults", "export", "com.officecommun.search", "-"],
-            capture_output=True,
-        )
-        if result.returncode != 0:
+        try:
+            raw_plist = source.read_bytes()
+        except OSError as error:
+            if strict:
+                raise RuntimeError(f"Search-Einstellungsdatei konnte nicht gelesen werden: {error}") from error
             return []
+    else:
+        if sys.platform != "darwin":
+            return []
+        try:
+            result = subprocess.run(
+                ["defaults", "export", "com.officecommun.search", "-"],
+                capture_output=True,
+            )
+        except OSError as error:
+            if strict:
+                raise RuntimeError(f"Search-Einstellungen konnten nicht über `defaults` gelesen werden: {error}") from error
+            return []
+        if result.returncode != 0:
+            stderr_text = result.stderr.decode("utf-8", errors="replace").strip()
+            if not strict or "does not exist" in stderr_text.lower() or not SEARCH_PLIST.is_file():
+                return []
+            raise RuntimeError(f"Search-Einstellungen konnten nicht gelesen werden: {stderr_text or 'defaults export fehlgeschlagen'}")
         raw_plist = result.stdout
+    if not raw_plist:
+        return []
     try:
         data = plistlib.loads(raw_plist)
-    except Exception:
+    except (ValueError, plistlib.InvalidFileException, expat.ExpatError) as error:
+        if strict:
+            raise RuntimeError(f"Search-Einstellungen konnten nicht geparst werden: {error}") from error
         return []
     if not isinstance(data, dict):
+        if strict:
+            raise RuntimeError("Ungültiges Format in den Search-Einstellungen.")
         return []
     raw = data.get("search.keywords")
     if raw is None:
@@ -214,12 +242,16 @@ def read_search_keywords(plist_file: Path | None = None) -> list[dict[str, objec
     elif isinstance(raw, (bytes, bytearray)):
         try:
             value = json.loads(bytes(raw).decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            if strict:
+                raise RuntimeError(f"Beschädigte search.keywords-Daten: {error}") from error
             return []
     elif isinstance(raw, str):
         try:
             value = json.loads(raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as error:
+            if strict:
+                raise RuntimeError(f"Beschädigte search.keywords-Daten: {error}") from error
             return []
     else:
         return []
@@ -236,22 +268,28 @@ def write_search_keywords(keywords: list[dict[str, object]], plist_file: Path | 
     if plist_file is not None:
         target = Path(plist_file)
         data: dict[str, object] = {}
-        if target.is_file():
+        if target.is_file() and target.stat().st_size > 0:
             try:
                 loaded = plistlib.loads(target.read_bytes())
-                if isinstance(loaded, dict):
-                    data = loaded
-            except Exception:
-                data = {}
+            except (OSError, ValueError, plistlib.InvalidFileException, expat.ExpatError) as error:
+                raise RuntimeError(
+                    f"Bestehende Search-Einstellungsdatei ist nicht lesbar und wird zum Schutz nicht überschrieben: {error}"
+                ) from error
+            if not isinstance(loaded, dict):
+                raise RuntimeError("Ungültiges Format in der Search-Einstellungsdatei.")
+            data = loaded
         data["search.keywords"] = payload
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
         return
-    result = subprocess.run(
-        ["defaults", "write", "com.officecommun.search", "search.keywords", "-data", payload.hex()],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(
+            ["defaults", "write", "com.officecommun.search", "search.keywords", "-data", payload.hex()],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as error:
+        raise RuntimeError(f"defaults write ist fehlgeschlagen: {error}") from error
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or "defaults write ist fehlgeschlagen.")
 
@@ -274,7 +312,7 @@ def xml_value(parent: ET.Element, name: str, value: object) -> None:
 def short_name_from_url(url: str, fallback: str) -> str:
     probe = url.replace("{searchTerms}", "SEARCHWORDSGOHERE").replace("%s", "SEARCHWORDSGOHERE")
     try:
-        host = urlparse(probe).hostname or ""
+        host = urlsplit(probe).hostname or ""
     except ValueError:
         host = ""
     if host.startswith("www."):
@@ -377,7 +415,7 @@ def validate_search_url(url: str) -> bool:
         return False
     probe = url.replace("%s", "SEARCHWORDSGOHERE")
     try:
-        parsed = urlparse(probe)
+        parsed = urlsplit(probe)
     except ValueError:
         return False
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -398,6 +436,11 @@ def validate_search_url(url: str) -> bool:
         return False
     if any(character.isspace() for character in hostname):
         return False
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
     if hostname.startswith(".") or hostname.endswith(".") or ".." in hostname:
         return False
     for label in hostname.split("."):
@@ -567,7 +610,7 @@ def import_search_xml(
     if not rows:
         raise ValueError("Die XML-Datei enthält keine gültigen Suchmaschinen.")
     candidates, skipped = prepare_search_import(rows)
-    existing = read_search_keywords(plist_file)
+    existing = read_search_keywords(plist_file, strict=True)
     backup_path = backup_search(existing, plist_file, profile)
     merged, added, updated = merge_search_keywords(existing, candidates)
     try:

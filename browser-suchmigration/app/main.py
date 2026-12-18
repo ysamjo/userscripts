@@ -307,22 +307,28 @@ def load_transfer():
 
     def import_xml_flow(profiles) -> None:
         xml_path = choose_xml_file()
-        entries, default_search = module.parse_transfer_xml(xml_path.read_text(encoding="utf-8"))
+        entries, xml_default_search = module.parse_transfer_xml(xml_path.read_text(encoding="utf-8"))
         target = choose_profile(profiles, "Zielprofil für den XML-Import auswählen:")
         target_is_search = module.is_search_profile(target)
-        if target_is_search:
-            default_search = None
+        default_search = None if target_is_search else xml_default_search
         entries = module.entries_for_import_for_profile(target, entries, default_search)
         result = module.preview_for_profile(target, entries)
         if result["conflicts"]:
             raise module.TransferError("Geschützte oder mehrdeutige Kürzel-Kollisionen: " + ", ".join(result["conflicts"][:5]))
         skipped = result.get("skipped", 0)
         skipped_line = f"{skipped} übersprungen (nicht unterstützte URL oder Kürzel)\n" if skipped else ""
-        default_message = (
-            f"\nStandardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
-            if default_search
-            else "\nStandardsuche: nicht in dieser XML enthalten\n"
-        )
+        if target_is_search:
+            default_message = (
+                f"\nStandardsuche ({xml_default_search['short_name']}) wird in Search nicht automatisch geändert.\n"
+                if xml_default_search
+                else "\nStandardsuche: nicht in dieser XML enthalten\n"
+            )
+        else:
+            default_message = (
+                f"\nStandardsuche: {default_search['short_name']} ({default_search['keyword']})\n"
+                if default_search
+                else "\nStandardsuche: nicht in dieser XML enthalten\n"
+            )
         confirm(
             "Import bestätigen",
             f"Ziel: {target['label']}\n\n{result['added']} neu\n{result['updated']} zu aktualisieren\n"

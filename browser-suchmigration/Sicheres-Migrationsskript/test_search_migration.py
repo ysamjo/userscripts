@@ -232,6 +232,21 @@ class SearchMigrationTests(unittest.TestCase):
         self.assertFalse(cli.validate_search_url("brave://search?q=%s"))
         self.assertFalse(cli.validate_search_url("https://example.com/search"))
         self.assertTrue(cli.validate_search_url("https://example.com/search?q=%s"))
+        self.assertTrue(cli.validate_search_url("https://example.com/search;q=%s"))
+        self.assertTrue(cli.validate_search_url("http://[::1]:8080/search?q=%s"))
+        self.assertFalse(cli.validate_search_url("https://exa mple.com/search?q=%s"))
+        self.assertFalse(cli.validate_search_url("https://[bad/search?q=%s"))
+
+    def test_corrupt_plist_raises_on_strict_read_and_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt = Path(tmp) / "corrupt.plist"
+            corrupt.write_text("<?xml version='1.0'?><plist><broken", encoding="utf-8")
+            for module in (cli, gui):
+                self.assertEqual(module.read_search_keywords(corrupt), [])
+                with self.assertRaises(RuntimeError):
+                    module.read_search_keywords(corrupt, strict=True)
+                with self.assertRaises(RuntimeError):
+                    module.write_search_keywords([], corrupt)
 
     def test_browser_running_search_uses_pgrep_x(self) -> None:
         completed = mock.Mock(stdout="", returncode=1)
